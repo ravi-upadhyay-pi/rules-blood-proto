@@ -1,7 +1,7 @@
 """Weld macro and rule for generating Blood packages from `.proto` files."""
 
-load("@rules_blood//weld:defs.bzl", "blood_library")
-load("@rules_proto//weld:defs.bzl", "ProtoInfo")
+load("@rules_blood//rules:defs.bzl", "blood_library")
+load("@rules_proto//rules:defs.bzl", "ProtoInfo")
 load(
     "//starlark:proto.bzl",
     "collect_transitive_schemas",

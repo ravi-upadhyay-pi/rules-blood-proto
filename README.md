@@ -34,9 +34,9 @@ Clang 16 or newer is the only tool you need to install. Everything else is downl
 
 ```starlark
 # api/BUILD
-load("@rules_blood//weld:defs.bzl", "blood_binary")
-load("@rules_blood_proto//weld:defs.bzl", "blood_proto_library")
-load("@rules_proto//weld:defs.bzl", "proto_library")
+load("@rules_blood//rules:defs.bzl", "blood_binary")
+load("@rules_blood_proto//rules:defs.bzl", "blood_proto_library")
+load("@rules_proto//rules:defs.bzl", "proto_library")
 
 proto_library(
     name = "user_proto",
@@ -73,7 +73,7 @@ Each message becomes a struct with `encode` and `decode`. The `package` line in 
 ## Layout
 
 - `starlark/` — build-system-agnostic pure Starlark helpers (target naming, deterministic schema ordering, and `generate_protos` arg builders).
-- `weld/` — thin Weld adapter exposing `blood_proto_library` and invoking `//tools:generate_protos`.
+- `rules/` — thin Weld adapter exposing `blood_proto_library` and invoking `//tools:generate_protos`.
 - `tools/` — Blood helper that stages `.proto` files and invokes `bproto`.
 
 ## Development
