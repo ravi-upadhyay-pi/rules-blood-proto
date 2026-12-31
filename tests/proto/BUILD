@@ -1,6 +1,6 @@
-load("@rules_blood//buck2:defs.bzl", "blood_test")
-load("@rules_proto//buck2:defs.bzl", "proto_library")
-load("//buck2:defs.bzl", "blood_proto_library")
+load("@rules_blood//weld:defs.bzl", "blood_test")
+load("@rules_proto//weld:defs.bzl", "proto_library")
+load("//weld:defs.bzl", "blood_proto_library")
 
 proto_library(
     name = "descriptor_proto",

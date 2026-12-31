@@ -1,46 +1,42 @@
 # rules-blood-proto
 
-A Buck2 rule that turns `.proto` files into Blood code during the build, so no generated files are checked in.
+A Weld rule that turns `.proto` files into Blood code during the build, so no generated files are checked in.
 
 ## Setup
 
-Add this repository, [`rules-blood`](https://github.com/ravi-upadhyay-pi/rules-blood), and [`rules-proto`](https://github.com/ravi-upadhyay-pi/rules-proto) as external cells in your root `.buckconfig`:
+Add this repository, [`rules-blood`](https://github.com/ravi-upadhyay-pi/rules-blood), and [`rules-proto`](https://github.com/ravi-upadhyay-pi/rules-proto) as dependencies in your root `WELD`:
 
-```ini
-[cells]
-rules_blood = rules_blood
-rules_blood_proto = rules_blood_proto
-rules_proto = rules_proto
+```python
+git_dep(
+    name = "rules_blood",
+    url = "https://github.com/ravi-upadhyay-pi/rules-blood.git",
+    rev = "<commit>",
+)
 
-[external_cells]
-rules_blood = git
-rules_blood_proto = git
-rules_proto = git
+git_dep(
+    name = "rules_blood_proto",
+    url = "https://github.com/ravi-upadhyay-pi/rules-blood-proto.git",
+    rev = "<commit>",
+)
 
-[external_cell_rules_blood]
-git_origin = https://github.com/ravi-upadhyay-pi/rules-blood.git
-commit_hash = <commit>
-
-[external_cell_rules_blood_proto]
-git_origin = https://github.com/ravi-upadhyay-pi/rules-blood-proto.git
-commit_hash = <commit>
-
-[external_cell_rules_proto]
-git_origin = https://github.com/ravi-upadhyay-pi/rules-proto.git
-commit_hash = <commit>
+git_dep(
+    name = "rules_proto",
+    url = "https://github.com/ravi-upadhyay-pi/rules-proto.git",
+    rev = "<commit>",
+)
 ```
 
-For `rules_blood` and `rules_proto`, use the commits in this repository's `.buckconfig`, or newer ones. The cells must have the names shown here.
+For `rules_blood` and `rules_proto`, use the commits in this repository's `WELD`, or newer ones. The dependency names must match those shown here.
 
 Clang 16 or newer is the only tool you need to install. Everything else is downloaded when it is first needed.
 
 ## `blood_proto_library`
 
 ```starlark
-# api/BUCK
-load("@rules_blood//buck2:defs.bzl", "blood_binary")
-load("@rules_blood_proto//buck2:defs.bzl", "blood_proto_library")
-load("@rules_proto//buck2:defs.bzl", "proto_library")
+# api/BUILD
+load("@rules_blood//weld:defs.bzl", "blood_binary")
+load("@rules_blood_proto//weld:defs.bzl", "blood_proto_library")
+load("@rules_proto//weld:defs.bzl", "proto_library")
 
 proto_library(
     name = "user_proto",
@@ -77,12 +73,12 @@ Each message becomes a struct with `encode` and `decode`. The `package` line in 
 ## Layout
 
 - `starlark/` — build-system-agnostic pure Starlark helpers (target naming, deterministic schema ordering, and `generate_protos` arg builders).
-- `buck2/` — thin Buck2 adapter exposing `blood_proto_library` and invoking `//tools:generate_protos`.
+- `weld/` — thin Weld adapter exposing `blood_proto_library` and invoking `//tools:generate_protos`.
 - `tools/` — Blood helper that stages `.proto` files and invokes `bproto`.
 
 ## Development
 
 ```sh
-buck2 build //...
-buck2 test //...
+weld build //...
+weld test //...
 ```

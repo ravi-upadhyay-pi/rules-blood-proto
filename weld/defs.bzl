@@ -1,7 +1,7 @@
-"""Buck2 macro for generating Blood packages from `.proto` files."""
+"""Weld macro and rule for generating Blood packages from `.proto` files."""
 
-load("@rules_blood//buck2:defs.bzl", "blood_library")
-load("@rules_proto//buck2:defs.bzl", "ProtoInfo")
+load("@rules_blood//weld:defs.bzl", "blood_library")
+load("@rules_proto//weld:defs.bzl", "ProtoInfo")
 load(
     "//starlark:proto.bzl",
     "collect_transitive_schemas",
@@ -28,7 +28,7 @@ def blood_proto_library(name, proto, package_name = None, visibility = []):
         visibility = visibility,
     )
 
-def _generated_sources_impl(ctx: AnalysisContext) -> list[Provider]:
+def _generated_sources_impl(ctx):
     proto = ctx.attrs.proto[ProtoInfo]
     ordered = collect_transitive_schemas(proto.transitive_sources.traverse())
     error = validate_transitive_schemas(ordered)
@@ -48,7 +48,7 @@ def _generated_sources_impl(ctx: AnalysisContext) -> list[Provider]:
                 schemas,
                 out.as_output(),
             ),
-            # Building the descriptor set makes `rules_proto` reject invalid files, and different files with one import path.
+            # Building the descriptor set makes `rules_proto` reject invalid files and conflicting import paths.
             hidden = proto.descriptor_set,
         ),
         category = "blood_generate_protos",
@@ -60,6 +60,6 @@ _generated_sources = rule(
     attrs = {
         "proto": attrs.dep(providers = [ProtoInfo]),
         "_bproto": attrs.exec_dep(providers = [RunInfo], default = "@rules_blood//pkgs:bproto"),
-        "_generate_protos": attrs.exec_dep(providers = [RunInfo], default = "//tools:generate_protos"),
+        "_generate_protos": attrs.exec_dep(providers = [RunInfo], default = "@rules_blood_proto//tools:generate_protos"),
     },
 )
