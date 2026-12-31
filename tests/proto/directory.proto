@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package rules_blood_proto.tests.directory;
+
+import "tests/proto/options.proto";
+import "tests/proto/person.proto";
+
+message Directory {
+  string title = 1;
+  repeated rules_blood_proto.tests.person.Person people = 2;
+}
+
+service DirectoryService {
+  rpc Find(rules_blood_proto.tests.person.Person) returns (Directory) {
+    option (rules_blood_proto.tests.options.route) = {path: "/find"};
+  }
+}

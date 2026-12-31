@@ -1,0 +1,17 @@
+namespace directory_test
+
+test "decode_encodedDirectory_restoresImportedMessages" {
+    // Arrange: a message holds another one that is defined in a different `.proto` file.
+    let ada = rules_blood_proto.tests.person.Person { name: "Ada", age: 36 }
+    let directory = rules_blood_proto.tests.directory.Directory { title: "Staff", people: [ada] }
+
+    // Act: write it to bytes and read it back.
+    let bytes = rules_blood_proto.tests.directory.Directory.encode(directory)
+    let decoded = rules_blood_proto.tests.directory.Directory.decode(bytes.view_of(), proto.Options.standard())?
+
+    // Assert: both messages are restored.
+    assert decoded.title == "Staff"
+    assert decoded.people.len() == 1
+    assert decoded.people[0].name == "Ada"
+    assert decoded.people[0].age == 36
+}

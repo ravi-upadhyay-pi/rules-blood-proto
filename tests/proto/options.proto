@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package rules_blood_proto.tests.options;
+
+import "google/protobuf/descriptor.proto";
+
+message Route {
+  string path = 1;
+}
+
+extend google.protobuf.MethodOptions {
+  Route route = 50001;  // An unmatched } in a comment.
+}
