@@ -1,0 +1,8 @@
+// Minimal stand-in for the file that `protoc` ships.
+syntax = "proto2";
+
+package google.protobuf;
+
+message MethodOptions {
+  extensions 1000 to max;
+}

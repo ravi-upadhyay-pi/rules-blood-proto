@@ -1,0 +1,463 @@
+namespace generate_protos
+
+// Generates Blood message codecs from `.proto` files with `bproto`.
+//
+// Usage:
+//   generate-protos <bproto> <schemas.json> <out_dir>
+//
+// <schemas.json> is a JSON array of `ProtoSourceSet` objects emitted by `rules-proto`.
+
+const DESCRIPTOR_PROTO: str = "google/protobuf/descriptor.proto"
+
+/// A list-form `.proto` input paired with its Weld `short_path`.
+@derive(std.Json)
+pub struct ProtoFile {
+    pub short_path: str
+    pub file: str
+}
+
+/// One target's `.proto` inputs, matching `rules-proto`'s `ProtoSourceSet`.
+@derive(std.Json)
+pub struct ProtoSourceSet {
+    pub package: str
+    pub srcs: Vec<ProtoFile>
+    pub named_srcs: Map<str, str>
+    pub named_dir: Option<str>
+}
+
+/// A `.proto` file and the path that `import` statements use for it.
+pub struct Schema {
+    pub file: str
+    pub import_path: str
+}
+
+/// Normalized output directory split into an existing parent to resolve and an optional leaf name.
+pub struct OutputTarget {
+    pub parent: str
+    pub name: Option<str>
+}
+
+@derive(Copy)
+pub struct UnclosedExtension { pub line: u64 }
+
+pub struct UnreadableSchema {
+    pub import_path: str
+    pub reason: str
+}
+
+@derive(Copy)
+priv struct NoSchemas {}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: generate-protos <bproto> <schemas.json> <out_dir>")
+            return 2
+        }
+        try {
+            generate(args[0], args[1], args[2])?
+        } catch {
+            UnreadableSchema { import_path, reason } => {
+                std.sys.Stdio.eprintln("rules_blood_proto: $import_path: $reason")
+                1
+            }
+            NoSchemas { .. } => {
+                std.sys.Stdio.eprintln("rules_blood_proto: no .proto files to generate")
+                1
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("rules_blood_proto: invalid JSON in ${args[1]}")
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("rules_blood_proto: io error ($kind) on $path")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("rules_blood_proto: invalid UTF-8 in ${args[1]}")
+                1
+            }
+            NotFound => {
+                std.sys.Stdio.eprintln("rules_blood_proto: invalid output path ${args[2]}")
+                1
+            }
+        }
+    }
+}
+
+priv fn generate(bproto: str, schemas_path: str, out_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnreadableSchema, NoSchemas, std.json.Bad, std.sys.IoError, std.Malformed, NotFound } {
+    let source_sets = std.json.decode<Vec<ProtoSourceSet>>(std.sys.Fs.read_text(schemas_path)?)?
+    let schemas = collect_schema_sets(source_sets)?
+    if schemas.is_empty() { fail NoSchemas {} }
+    let resolved_out = resolve_output_dir(out_dir)?
+    // bproto accepts one `--proto-path` and rejects symlinks, so every file is copied into one real directory.
+    let scratch = open_scratch_dir()?
+    defer std.r#test.TempDir.close_quiet(move scratch)
+    for schema in schemas {
+        stage_schema(schema, scratch)?
+    }
+    let command = std.sys.command(bproto)
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    std.sys.arg(mut command, "generate")
+    std.sys.arg(mut command, "--proto-path")
+    std.sys.arg(mut command, std.sys.Fs.resolve(scratch.path())?)
+    std.sys.arg(mut command, "--out")
+    std.sys.arg(mut command, resolved_out)
+    for schema in schemas {
+        std.sys.arg(mut command, bproto_input_path(schema.import_path))
+    }
+    match std.sys.Process.run_status(command)?.status {
+        .Code(code) => code
+        .Signal { number } => {
+            std.sys.Stdio.eprintln("rules_blood_proto: bproto terminated by signal $number")
+            1
+        }
+        .Unknown => {
+            std.sys.Stdio.eprintln("rules_blood_proto: bproto terminated unexpectedly")
+            1
+        }
+    }
+}
+
+priv fn resolve_output_dir(out_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    let target = split_output_dir(out_dir)?
+    let resolved_parent = std.sys.Fs.resolve(target.parent)?
+    match target.name {
+        .Some(name) => std.path.join(resolved_parent, name)
+        .None => resolved_parent
+    }
+}
+
+/// Splits `out_dir` into the existing parent directory to resolve and an optional output leaf name.
+pub fn split_output_dir(out_dir: str) -> OutputTarget fails { NotFound } {
+    if out_dir.is_empty() { fail NotFound {} }
+    let normalized = std.path.normalize(out_dir)
+    if normalized == "/" { fail NotFound {} }
+    let name = std.path.file_name(normalized) catch {
+        NotFound => return OutputTarget { parent: normalized, name: .None }
+    }
+    let raw_parent = std.path.parent(normalized)?
+    let parent = if raw_parent.is_empty() { "." } else { raw_parent }
+    OutputTarget { parent, name: .Some(name) }
+}
+
+priv fn open_scratch_dir() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Env.var_non_empty("WELD_SCRATCH_PATH") is .Some(base) {
+        std.sys.Fs.make_dir_all(base)?
+        return std.r#test.TempDir.new_in(std.sys.Fs.resolve(base)?, "generate_protos")?
+    }
+    std.r#test.TempDir.with_prefix("generate_protos")?
+}
+
+/// Prefixes `-`-starting import paths with `./` so `bproto` never parses them as flags.
+pub fn bproto_input_path(import_path: str) -> str {
+    if import_path.starts_with("-") { "./$import_path" } else { import_path.clone() }
+}
+
+/// Returns true when `path` is a safe relative `.proto` import path with no traversal or control bytes.
+pub fn is_valid_import_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") || std.path.has_win_prefix(path) {
+        return false
+    }
+    let start: u64 = 0
+    for index in 0..=path.len() {
+        if index < path.len() {
+            let byte = path.byte(index)
+            if byte < ' ' || byte == 127 || byte == '\\' { return false }
+        }
+        if index == path.len() || path.byte(index) == '/' {
+            if index == start { return false }
+            let segment = path[start..index]
+            if segment == "." || segment == ".." { return false }
+            start = index + 1
+        }
+    }
+    true
+}
+
+/// Computes the `.proto` import path for a list-form `srcs` entry.
+///
+/// Weld's `short_path` is repo-relative for source files and target-relative for generated files.
+pub fn resolve_import_path(package: str, entry: ProtoFile) -> str {
+    if !entry.file.starts_with("weld-out/gen/") || package.is_empty() {
+        return entry.short_path.clone()
+    }
+    let pkg = std.text.trim_matches(package, "/")
+    let rel = strip_leading_slashes(entry.short_path)
+    if pkg.is_empty() { rel.clone() } else if rel.is_empty() { pkg.clone() } else { "$pkg/$rel" }
+}
+
+priv fn strip_leading_slashes(path: str) -> str {
+    let start: u64 = 0
+    while start < path.len() && path.byte(start) == '/' { start += 1 }
+    path[start..path.len()].clone()
+}
+
+/// Merges `ProtoSourceSet`s by import path in sorted order, validating paths and omitting `descriptor.proto`.
+pub fn collect_schema_sets(source_sets: [ProtoSourceSet]) -> Vec<Schema> fails { UnreadableSchema } {
+    let files: Map<str, str> = Map.new()
+    for source_set in source_sets {
+        for entry in source_set.srcs {
+            let import_path = resolve_import_path(source_set.package, entry)
+            insert_schema(mut files, move import_path, entry.file.clone())?
+        }
+        for import_path in source_set.named_srcs.keys_view() {
+            let file = match source_set.named_dir {
+                .Some(dir) => std.path.join(dir, import_path)
+                .None => source_set.named_srcs.lookup(import_path) ?? ""
+            }
+            insert_schema(mut files, import_path.clone(), move file)?
+        }
+    }
+    let keys = files.keys()
+    keys.sort()
+    let schemas: Vec<Schema> = []
+    for import_path in keys {
+        if import_path != DESCRIPTOR_PROTO {
+            schemas.push(Schema { file: files.lookup(import_path) ?? "", import_path: import_path.clone() })
+        }
+    }
+    schemas
+}
+
+priv fn insert_schema(mut files: Map<str, str>, move import_path: str, move file: str) fails { UnreadableSchema } {
+    if file.is_empty() {
+        fail UnreadableSchema { import_path, reason: "empty schema file path" }
+    }
+    if !is_valid_import_path(import_path) {
+        fail UnreadableSchema { import_path, reason: "invalid import path" }
+    }
+    files.insert(move import_path, move file)
+}
+
+priv fn stage_schema(schema: Schema, scratch: std.r#test.TempDir) needs { std.sys.Fs } fails { UnreadableSchema, std.sys.IoError, NotFound } {
+    if !is_valid_import_path(schema.import_path) {
+        fail UnreadableSchema { import_path: schema.import_path.clone(), reason: "invalid import path" }
+    }
+    let source = std.sys.Fs.read_text(schema.file) catch {
+        std.Malformed { .. } => fail UnreadableSchema { import_path: schema.import_path.clone(), reason: "invalid UTF-8" }
+        _ => ?
+    }
+    let prepared = remove_option_extensions(source) catch {
+        UnclosedExtension { line } => fail UnreadableSchema { import_path: schema.import_path.clone(), reason: "unclosed `extend` block on line $line" }
+    }
+    let staged = scratch.join(schema.import_path)?
+    std.sys.Fs.make_dir_all(std.path.parent(staged)?)?
+    std.sys.write_text(staged, prepared)?
+}
+
+/// Removes custom option definitions and the descriptor import, keeping line numbers.
+///
+/// `bproto` rejects every `extend` block and the proto2 `descriptor.proto` by design. Custom
+/// options do not affect message encoding, so the staged copy can drop them.
+pub fn remove_option_extensions(source: str) -> str fails { UnclosedExtension } {
+    let tokens = tokenize(source)
+    let package_parts = find_package_parts(source, tokens)
+    let result = ""
+    let copied: u64 = 0
+    let index: u64 = 0
+    while index < tokens.len() {
+        let end_index = option_extension_end(source, tokens, index, package_parts)? ?? descriptor_import_end(source, tokens, index) ?? index
+        if end_index > index {
+            let start = tokens[index].start
+            let end = tokens[end_index - 1].end
+            result.push(source[copied..start])
+            for _ in 0..std.text.count(source[start..end], "\n") { result.push("\n") }
+            copied = end
+            index = end_index
+        } else {
+            index += 1
+        }
+    }
+    result.push(source[copied..source.len()])
+    result
+}
+
+priv struct QualifiedName {
+    leading_dot: bool
+    parts: Vec<str>
+    end_index: u64
+}
+
+/// Finds the top-level `package <a.b.c>;` segments in `tokens`, or an empty list if none is declared.
+priv fn find_package_parts(source: str, tokens: [Token]) -> Vec<str> {
+    let brace_depth: u64 = 0
+    let index: u64 = 0
+    while index < tokens.len() {
+        if brace_depth == 0 && token_is(source, tokens, index, "package") {
+            if parse_qualified_name(source, tokens, index + 1) is .Some(pkg) && !pkg.leading_dot && token_is(source, tokens, pkg.end_index, ";") {
+                return pkg.parts
+            }
+        }
+        if token_is(source, tokens, index, "{") { brace_depth += 1 }
+        if token_is(source, tokens, index, "}") && brace_depth > 0 { brace_depth -= 1 }
+        index += 1
+    }
+    []
+}
+
+/// Parses an optional leading `.` followed by dot-separated identifier segments starting at `start`.
+priv fn parse_qualified_name(source: str, tokens: [Token], start: u64) -> Option<QualifiedName> {
+    let index = start
+    let leading_dot = token_is(source, tokens, index, ".")
+    if leading_dot { index += 1 }
+    if !is_ident_token(source, tokens, index) { return .None }
+    let parts: Vec<str> = [token_text(source, tokens[index])]
+    index += 1
+    while token_is(source, tokens, index, ".") && is_ident_token(source, tokens, index + 1) {
+        parts.push(token_text(source, tokens[index + 1]))
+        index += 2
+    }
+    .Some(QualifiedName { leading_dot, parts, end_index: index })
+}
+
+/// Returns the index after an `extend` block targeting a `google.protobuf.*Options` message at `index`.
+priv fn option_extension_end(source: str, tokens: [Token], index: u64, package_parts: [str]) -> Option<u64> fails { UnclosedExtension } {
+    if !token_is(source, tokens, index, "extend") { return .None }
+    let .Some(target) = parse_qualified_name(source, tokens, index + 1) else { return .None }
+    if !token_is(source, tokens, target.end_index, "{") || !is_option_extension_target(target, package_parts) {
+        return .None
+    }
+    let depth: u64 = 0
+    for position in target.end_index..tokens.len() {
+        if token_is(source, tokens, position, "{") { depth += 1 }
+        if token_is(source, tokens, position, "}") {
+            depth -= 1
+            if depth == 0 { return .Some(position + 1) }
+        }
+    }
+    fail UnclosedExtension { line: std.text.count(source[0..tokens[index].start], "\n") + 1 }
+}
+
+priv fn is_option_extension_target(target: QualifiedName, package_parts: [str]) -> bool {
+    if matches_google_protobuf_option(target.parts) { return true }
+    if target.leading_dot { return false }
+    if target.parts.len() == 2 && target.parts[0] == "protobuf" && is_descriptor_option_name(target.parts[1]) {
+        return package_parts.len() >= 1 && package_parts[0] == "google"
+    }
+    if target.parts.len() == 1 && is_descriptor_option_name(target.parts[0]) {
+        return package_parts.len() >= 2 && package_parts[0] == "google" && package_parts[1] == "protobuf"
+    }
+    false
+}
+
+priv fn matches_google_protobuf_option(parts: [str]) -> bool {
+    parts.len() == 3 && parts[0] == "google" && parts[1] == "protobuf" && is_descriptor_option_name(parts[2])
+}
+
+priv fn is_descriptor_option_name(name: str) -> bool {
+    match name {
+        "FileOptions"
+        | "MessageOptions"
+        | "FieldOptions"
+        | "OneofOptions"
+        | "EnumOptions"
+        | "EnumValueOptions"
+        | "ServiceOptions"
+        | "MethodOptions"
+        | "ExtensionRangeOptions" => true
+        _ => false
+    }
+}
+
+/// Returns the index after an `import "google/protobuf/descriptor.proto";` statement that begins at `index`.
+priv fn descriptor_import_end(source: str, tokens: [Token], index: u64) -> Option<u64> {
+    if !token_is(source, tokens, index, "import") { return .None }
+    let path = index + 1
+    if token_is(source, tokens, path, "public") || token_is(source, tokens, path, "weak") { path += 1 }
+    let names_descriptor = token_is(source, tokens, path, "\"$DESCRIPTOR_PROTO\"") || token_is(source, tokens, path, "'$DESCRIPTOR_PROTO'")
+    if names_descriptor && token_is(source, tokens, path + 1, ";") { .Some(path + 2) } else { .None }
+}
+
+/// A name, a quoted string with its quotes, or a single punctuation byte, as a byte range of the source.
+@derive(Copy)
+priv struct Token {
+    start: u64
+    end: u64
+}
+
+priv fn is_ident_token(source: str, tokens: [Token], index: u64) -> bool {
+    if index >= tokens.len() { return false }
+    let first = source.byte(tokens[index].start)
+    (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+}
+
+priv fn token_is(source: str, tokens: [Token], index: u64, text: str) -> bool {
+    index < tokens.len() && token_text(source, tokens[index]) == text
+}
+
+priv fn token_text(source: str, token: Token) -> str {
+    source[token.start..token.end].clone()
+}
+
+/// Splits `source` into tokens, skipping whitespace and comments.
+priv fn tokenize(source: str) -> Vec<Token> {
+    let tokens: Vec<Token> = []
+    let position: u64 = 0
+    while position < source.len() {
+        let start = position
+        let byte = source.byte(position)
+        let next = if position + 1 < source.len() { source.byte(position + 1) } else { 0 }
+        if is_space(byte) {
+            position += 1
+        } else if byte == '/' && next == '/' {
+            position = source.find_from("\n", position) ?? source.len()
+        } else if byte == '/' && next == '*' {
+            position = skip_block_comment(source, position)
+        } else {
+            position = if byte == '"' || byte == '\'' { string_end(source, position) } else if is_name_byte(byte) { name_end(source, position) } else { position + 1 }
+            tokens.push(Token { start, end: position })
+        }
+    }
+    tokens
+}
+
+/// Returns the position after the block comment that begins at `start`, or the end of an unclosed one.
+priv fn skip_block_comment(source: str, start: u64) -> u64
+requires start + 2 <= source.len()
+ensures { end => end >= start + 2 && end <= source.len() }
+{
+    let closing = source.find_from("*/", start + 2) catch {
+        NotFound => return source.len()
+    }
+    closing + 2
+}
+
+/// Returns the position after the string that begins at `start`. An unclosed string ends at its line.
+priv fn string_end(source: str, start: u64) -> u64
+requires start < source.len()
+ensures { end => end > start && end <= source.len() }
+{
+    let quote = source.byte(start)
+    let position = start + 1
+    while position < source.len() && source.byte(position) != '\n' {
+        if source.byte(position) == quote { return position + 1 }
+        // A backslash also takes the next byte, unless that is the end of the line.
+        let escapes_next = source.byte(position) == '\\' && position + 1 < source.len() && source.byte(position + 1) != '\n'
+        position += if escapes_next { 2 } else { 1 }
+    }
+    position
+}
+
+/// Returns the position after the name that begins at `start`.
+priv fn name_end(source: str, start: u64) -> u64
+requires start <= source.len()
+ensures { end => end >= start && end <= source.len() }
+{
+    let position = start
+    while position < source.len() && is_name_byte(source.byte(position)) {
+        position += 1
+    }
+    position
+}
+
+/// Non-ASCII bytes count as part of a name, so tokens never split a multi-byte character.
+priv fn is_name_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte >= 128
+}
+
+priv fn is_space(byte: u8) -> bool {
+    byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'
+}

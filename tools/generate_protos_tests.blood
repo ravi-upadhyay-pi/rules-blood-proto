@@ -1,0 +1,466 @@
+namespace generate_protos
+
+test "removeOptionExtensions_nestedBraces_removesWholeBlock" {
+    // Arrange: a field option inside the block has braces of its own.
+    let source = """
+        extend google.protobuf.FieldOptions {
+          A a = 1 [(b) = {c: {}}];
+        }
+        message M {}
+        """
+
+    // Act: remove the block.
+    let result = remove_option_extensions(source)?
+
+    // Assert: the message stays on its line.
+    assert result == "\n\n\nmessage M {}"
+}
+
+test "removeOptionExtensions_bracesInCommentsAndStrings_ignoresThem" {
+    // Arrange: closing braces appear in both kinds of comment and in a string.
+    let source = """
+        extend .google.protobuf.FileOptions {
+          // }
+          /* } */ string a = 1 [json_name = "}"];
+        }
+        message M {}
+        """
+
+    // Act: remove the block.
+    let result = remove_option_extensions(source)?
+
+    // Assert: only the real closing brace ended the block.
+    assert result == "\n\n\n\nmessage M {}"
+}
+
+test "removeOptionExtensions_escapedQuotes_staysInsideString" {
+    // Arrange: strings hold an escaped quote, a closing brace, and an escaped backslash at the end.
+    let source = """
+        extend google.protobuf.FileOptions {
+          string a = 1 [(b) = "\\"}", (c) = '\\\\'];
+        }
+        message M {}
+        """
+
+    // Act: remove the block.
+    let result = remove_option_extensions(source)?
+
+    // Assert: neither escape ended its string early or late.
+    assert result == "\n\n\nmessage M {}"
+}
+
+test "removeOptionExtensions_descriptorImport_removesOnlyThatImport" {
+    // Arrange: the descriptor import comes before another import.
+    let source = """
+        import "google/protobuf/descriptor.proto";
+        import "a.proto";
+        """
+
+    // Act: remove the import.
+    let result = remove_option_extensions(source)?
+
+    // Assert: the other import is untouched.
+    assert result == "\nimport \"a.proto\";"
+}
+
+test "removeOptionExtensions_publicImportWithComment_removesImport" {
+    // Arrange: the statement has a modifier, single quotes, and a comment across two lines.
+    let source = """
+        import public /* why
+        not */ 'google/protobuf/descriptor.proto' ;
+        message M {}
+        """
+
+    // Act: remove the import.
+    let result = remove_option_extensions(source)?
+
+    // Assert: both lines are left empty.
+    assert result == "\n\nmessage M {}"
+}
+
+test "removeOptionExtensions_commentedCode_keepsSource" {
+    // Arrange: a block and an import exist only in comments.
+    let source = """
+        // extend google.protobuf.FileOptions {
+        /* import "google/protobuf/descriptor.proto"; */
+        """
+
+    // Act: look for code to remove.
+    let result = remove_option_extensions(source)?
+
+    // Assert: nothing changed.
+    assert result == source
+}
+
+test "removeOptionExtensions_otherExtension_keepsSource" {
+    // Arrange: the block extends a message that is not an option, next to non-ASCII text.
+    let source = """
+        // Größe
+        extend my.Options { string é = 1; }
+        """
+
+    // Act: look for code to remove.
+    let result = remove_option_extensions(source)?
+
+    // Assert: bproto gets to report it.
+    assert result == source
+}
+
+test "removeOptionExtensions_spacedDottedTarget_removesBlock" {
+    // Arrange: whitespace and comments split the dots of a google.protobuf option target.
+    let source = """
+        extend google . protobuf /* opt */ . FieldOptions {
+          string x = 50001;
+        }
+        message M {}
+        """
+
+    // Act: remove the block.
+    let result = remove_option_extensions(source)?
+
+    // Assert: the block is removed while preserving line numbers.
+    assert result == "\n\n\nmessage M {}"
+}
+
+test "removeOptionExtensions_googleProtobufPackageUnqualifiedOption_removesBlock" {
+    // Arrange: a file in package google.protobuf extends FieldOptions without qualification.
+    let source = """
+        package google.protobuf;
+        extend FieldOptions {
+          string x = 50001;
+        }
+        message M {}
+        """
+
+    // Act: remove the block.
+    let result = remove_option_extensions(source)?
+
+    // Assert: the package-scoped option extension is removed and package/message stay in place.
+    assert result == "package google.protobuf;\n\n\n\nmessage M {}"
+}
+
+test "removeOptionExtensions_googlePackageProtobufQualifiedOption_removesBlock" {
+    // Arrange: a file in package google extends protobuf.FieldOptions with spaces around the dot.
+    let source = """
+        package google;
+        extend protobuf . FieldOptions {
+          string x = 50001;
+        }
+        message M {}
+        """
+
+    // Act: remove the block.
+    let result = remove_option_extensions(source)?
+
+    // Assert: the partially qualified option extension is removed while preserving lines.
+    assert result == "package google;\n\n\n\nmessage M {}"
+}
+
+test "removeOptionExtensions_userPackageUnqualifiedFieldOptions_keepsSource" {
+    // Arrange: a user package defines or extends its own FieldOptions message.
+    let source = """
+        package my.app;
+        extend FieldOptions {
+          string x = 50001;
+        }
+        """
+
+    // Act: look for option definitions.
+    let result = remove_option_extensions(source)?
+
+    // Assert: user extensions are never stripped.
+    assert result == source
+}
+
+test "removeOptionExtensions_googleProtobufPackageCustomExtension_keepsSource" {
+    // Arrange: a file in package google.protobuf extends a non-option or root-qualified target.
+    let source = """
+        package google.protobuf;
+        extend .FieldOptions { string a = 50001; }
+        extend CustomOptions { string b = 50002; }
+        """
+
+    // Act: look for option definitions.
+    let result = remove_option_extensions(source)?
+
+    // Assert: neither root-qualified nor non-descriptor extensions are stripped.
+    assert result == source
+}
+
+test "removeOptionExtensions_unclosedBlock_failsWithLine" {
+    // Arrange: the block on the second line never closes.
+    let source = """
+        syntax = "proto3";
+        extend google.protobuf.FileOptions {
+        """
+
+    // Act: remove the block.
+    let result = try remove_option_extensions(source)
+
+    // Assert: the error points at the block.
+    let .Some(error) = result.err() else { assert false }
+    assert error.line == 2
+}
+
+test "removeOptionExtensions_arbitraryInputs_neverTrapsAndPreservesNewlines" {
+    let accepted: u64 = 0
+    let removed: u64 = 0
+    let refused: u64 = 0
+    verify.property(name: "removeOptionExtensions_arbitraryInputs", seed: 1, trials: 200) { mut t =>
+        // Arrange: pieces of code in any order, cut short or mixed with random text.
+        let source = ""
+        for _ in 0..t.pick(8) {
+            source.push(any_piece(mut t))
+        }
+
+        // Act: remove option definitions, which fails for an unclosed block.
+        let result = try remove_option_extensions(source)
+
+        // Assert: an accepted source keeps its number of lines, and an error names one of them.
+        let newlines = std.text.count(source, "\n")
+        match result {
+            .Ok(stripped) => {
+                accepted += 1
+                if stripped != source { removed += 1 }
+                std.text.count(stripped, "\n") == newlines
+            }
+            .Err(error) => {
+                refused += 1
+                error.line >= 1 && error.line <= newlines + 1
+            }
+        }
+    }
+    assert accepted > 0
+    assert removed > 0
+    assert refused > 0
+}
+
+test "removeOptionExtensions_strippedOutput_isIdempotent" {
+    let changed: u64 = 0
+    verify.property(name: "removeOptionExtensions_strippedOutput", seed: 1, trials: 200) { mut t =>
+        // Arrange: whole statements in any order, stripped once.
+        let source = ""
+        for _ in 0..t.pick(8) {
+            source.push(any_statement(mut t))
+        }
+        let .Ok(stripped) = try remove_option_extensions(source) else { return false }
+        if stripped != source { changed += 1 }
+
+        // Act: strip the result again.
+        let again = try remove_option_extensions(stripped)
+
+        // Assert: nothing was left to remove.
+        if again is .Ok(result) { result == stripped } else { false }
+    }
+    assert changed > 0
+}
+
+test "removeOptionExtensions_nonOptionExtend_preservesBlock" {
+    let checked: u64 = 0
+    verify.property(name: "removeOptionExtensions_nonOptionExtend", seed: 1, trials: 200) { mut t =>
+        // Arrange: extend a message that is not an option, with any number of fields.
+        let names = ["my.Foo", "google.protobuf.Any", "my.google.protobuf.FieldOptions", "Options"]
+        let source = "extend ${names[t.pick(names.len())]} {\n"
+        for number in 0..t.pick(5) {
+            source.push("  string field_$number = ${number + 1} [(tag) = {value: \"}\"}];\n")
+        }
+        source.push("}\n")
+
+        // Act: look for option definitions.
+        let result = try remove_option_extensions(source)
+        checked += 1
+
+        // Assert: the block is unchanged.
+        if result is .Ok(kept) { kept == source } else { false }
+    }
+    assert checked > 0
+}
+
+test "collectSchemaSets_descriptorAndNamedDir_filtersAndSorts" {
+    // Arrange: descriptor.proto in named_srcs plus z.proto and a.proto in list srcs.
+    let named_srcs: Map<str, str> = Map.new()
+    named_srcs.insert("google/protobuf/descriptor.proto", "raw/d.proto")
+    named_srcs.insert("api/m.proto", "raw/m.proto")
+    let source_set = ProtoSourceSet {
+        package: "api",
+        srcs: [
+            ProtoFile { short_path: "api/z.proto", file: "api/z.proto" },
+            ProtoFile { short_path: "gen.proto", file: "weld-out/gen/cfg/repo/1/api/gen/gen.proto" },
+        ],
+        named_srcs,
+        named_dir: .Some("weld-out/gen/cfg/repo/1/api/t/named_sources"),
+    }
+
+    // Act: collect the schemas.
+    let schemas = collect_schema_sets([source_set])?
+
+    // Assert: descriptor.proto is omitted, named_dir is used, and results are sorted.
+    assert schemas.len() == 3
+    assert schemas[0].import_path == "api/gen.proto"
+    assert schemas[0].file == "weld-out/gen/cfg/repo/1/api/gen/gen.proto"
+    assert schemas[1].import_path == "api/m.proto"
+    assert schemas[1].file == "weld-out/gen/cfg/repo/1/api/t/named_sources/api/m.proto"
+    assert schemas[2].import_path == "api/z.proto"
+    assert schemas[2].file == "api/z.proto"
+}
+
+test "collectSchemaSets_descriptorOnly_returnsEmpty" {
+    // Arrange: a source set containing only descriptor.proto.
+    let named_srcs: Map<str, str> = Map.new()
+    named_srcs.insert("google/protobuf/descriptor.proto", "in/d.proto")
+    let source_set = ProtoSourceSet {
+        package: "",
+        srcs: [],
+        named_srcs,
+        named_dir: .None,
+    }
+
+    // Act: collect the schemas.
+    let schemas = collect_schema_sets([source_set])?
+
+    // Assert: no generatable schemas remain.
+    assert schemas.is_empty()
+}
+
+test "collectSchemaSets_unsafeImportPaths_fails" {
+    // Arrange: absolute, traversal, drive-prefixed, backslash, and malformed import paths.
+    let bad_paths = ["/etc/passwd", "../escape.proto", "a/../b.proto", "./a.proto", "a//b.proto", "a\\b.proto", "C:a.proto", "a/", ""]
+    let rejected: u64 = 0
+
+    // Act: validate and collect each unsafe path.
+    for path in bad_paths {
+        let named_srcs: Map<str, str> = Map.new()
+        named_srcs.insert(path.clone(), "in/a.proto")
+        let source_set = ProtoSourceSet { package: "", srcs: [], named_srcs, named_dir: .None }
+        if !is_valid_import_path(path) && (try collect_schema_sets([source_set])).is_err() {
+            rejected += 1
+        }
+    }
+
+    // Assert: every unsafe import path is rejected.
+    assert rejected == bad_paths.len()
+}
+
+test "collectSchemaSets_emptyFilePath_fails" {
+    // Arrange: a schema entry with an empty file path.
+    let source_set = ProtoSourceSet {
+        package: "",
+        srcs: [ProtoFile { short_path: "api/a.proto", file: "" }],
+        named_srcs: Map.new(),
+        named_dir: .None,
+    }
+
+    // Act: collect the schemas.
+    let result = try collect_schema_sets([source_set])
+
+    // Assert: empty file paths are rejected rather than silently skipped.
+    let .Some(error) = result.err() else { assert false }
+    assert error.reason == "empty schema file path"
+}
+
+test "splitOutputDir_bareAndTrailingSlash_normalizesParentToDot" {
+    // Arrange: bare output directory names with and without trailing slashes or ./ prefix.
+    let inputs = ["out", "out/", "./out", "./out/"]
+    let matched: u64 = 0
+
+    // Act: split each output directory path.
+    for input in inputs {
+        let target = split_output_dir(input)?
+        if target.parent == "." && target.name is .Some(name) && name == "out" {
+            matched += 1
+        }
+    }
+
+    // Assert: each resolves parent to "." with leaf "out".
+    assert matched == inputs.len()
+}
+
+test "splitOutputDir_currentDir_returnsDotWithoutLeaf" {
+    // Arrange: current directory forms "." and "./".
+    let inputs = [".", "./"]
+    let matched: u64 = 0
+
+    // Act: split each current-directory path.
+    for input in inputs {
+        let target = split_output_dir(input)?
+        if target.parent == "." && target.name.is_none() {
+            matched += 1
+        }
+    }
+
+    // Assert: both resolve directly to "." with no extra leaf component.
+    assert matched == inputs.len()
+}
+
+test "splitOutputDir_nestedAndRootPaths_splitsOrRejects" {
+    // Arrange: nested relative/absolute paths plus invalid empty and root paths.
+    let nested_input = "a/b/out/"
+    let root_child_input = "/out"
+
+    // Act: split valid paths and try invalid empty and root paths.
+    let nested = split_output_dir(nested_input)?
+    let root_child = split_output_dir(root_child_input)?
+    let empty_result = try split_output_dir("")
+    let root_result = try split_output_dir("/")
+
+    // Assert: valid paths split cleanly while empty and root fail.
+    assert nested.parent == "a/b"
+    assert nested.name is .Some(nested_name) && nested_name == "out"
+    assert root_child.parent == "/"
+    assert root_child.name is .Some(root_name) && root_name == "out"
+    assert empty_result.is_err()
+    assert root_result.is_err()
+}
+
+test "bprotoInputPath_leadingDash_prefixesDotSlash" {
+    // Arrange: import paths that begin with one or two dashes.
+    let single_dash = "-dashed.proto"
+    let double_dash = "--flag-like.proto"
+
+    // Act: build the operands passed to bproto.
+    let single_operand = bproto_input_path(single_dash)
+    let double_operand = bproto_input_path(double_dash)
+
+    // Assert: both are prefixed so bproto never parses them as flags.
+    assert single_operand == "./-dashed.proto"
+    assert double_operand == "./--flag-like.proto"
+}
+
+test "bprotoInputPath_normalPath_keepsPath" {
+    // Arrange: a regular relative import path.
+    let import_path = "api/v1/user.proto"
+
+    // Act: build the operand passed to bproto.
+    let operand = bproto_input_path(import_path)
+
+    // Assert: the path is unchanged.
+    assert operand == "api/v1/user.proto"
+}
+
+const STATEMENTS: [str; 11] = [
+    "extend google.protobuf.FieldOptions {\n  Rule rule = 1 [(note) = {text: \"}\"}];\n}\n",
+    "extend .google.protobuf.MethodOptions { string route = 50001; }\n",
+    "extend google . protobuf . FieldOptions { string x = 50001; }\n",
+    "package google.protobuf;\nextend FieldOptions { string x = 50001; }\n",
+    "import \"google/protobuf/descriptor.proto\";\n",
+    "import public 'google/protobuf/descriptor.proto';\n",
+    "import \"api/user.proto\";\n",
+    "extend my.Foo {\n  string name = 1;\n}\n",
+    "// extend google.protobuf.FileOptions {\n",
+    "/* import \"google/protobuf/descriptor.proto\";\n } */\n",
+    "message User {\n  string name = 1 [json_name = 'it\\'s \\\\'];\n}\n",
+]
+
+priv fn any_statement(mut t: std.Tape) -> str {
+    STATEMENTS[t.pick(STATEMENTS.len())].clone()
+}
+
+/// Returns a statement, a piece that opens or closes something on its own, or random text.
+priv fn any_piece(mut t: std.Tape) -> str {
+    let pieces = ["{", "}", "\"", "'", "\\", "/*", "*/", "//", "\n", ";", "extend ", "google.protobuf.FileOptions ", "extend google.protobuf.FileOptions {", "import "]
+    match t.pick(4) {
+        0 => pieces[t.pick(pieces.len())].clone()
+        1 => t.utf8(12)
+        _ => any_statement(mut t)
+    }
+}

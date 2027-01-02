@@ -1,0 +1,52 @@
+// Native Weldlang macro and rule for generating Blood packages from `.proto` files.
+load("@rules_blood//rules:defs.weld", blood)
+
+// Generates message codecs for a `proto_library` and everything it imports, as one `blood_library`.
+// All those files go into the Blood package `package_name`, which defaults to `name`.
+fn blood_proto_library(
+    name: str,
+    proto: Dep,
+    package_name: Option<str> = None,
+    visibility: Vec<str> = [],
+) {
+    let sources_name = "${name}_sources"
+    generated_sources(
+        name: sources_name,
+        proto: proto,
+    )
+    let resolved_package = if package_name == None || package_name == "" {
+        name
+    } else {
+        package_name
+    }
+    blood.blood_library(
+        name: name,
+        package_name: resolved_package,
+        srcs: [":$sources_name"],
+        deps: ["@rules_blood//pkgs:proto"],
+        visibility: visibility,
+    )
+}
+
+// Emits generated Blood sources for the transitive `.proto` graph of `proto`.
+rule generated_sources(
+    proto: Dep,
+    bproto: ExecDep = "@rules_blood//pkgs:bproto",
+    generate_protos: ExecDep = "@rules_blood_proto//tools:generate_protos",
+) {
+    let info = proto.ProtoInfo
+    let schemas = ctx.actions.write_json(
+        out: "schemas.json",
+        content: info.transitive_sources,
+        with_inputs: true,
+    )
+    return ctx.actions.run(
+        category: "blood_generate_protos",
+        cmd: [generate_protos.RunInfo.args, bproto.RunInfo.args, schemas, "$(out)"],
+        inputs: [schemas] + info.transitive_inputs,
+        // Building the descriptor set makes `rules_proto` reject invalid files and conflicting import paths.
+        hidden: [info.descriptor_set],
+        out: "generated",
+        is_dir: true,
+    )
+}
