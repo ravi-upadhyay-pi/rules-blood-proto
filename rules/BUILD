@@ -1,1 +1,1 @@
-# Package marker for Weld rules loading `//starlark:proto.bzl`.
+// Package marker for Weldlang rules loading `//tools:generate_protos`.

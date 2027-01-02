@@ -3,11 +3,27 @@ namespace generate_protos
 // Generates Blood message codecs from `.proto` files with `bproto`.
 //
 // Usage:
-//   generate-protos <bproto> <schemas.tsv> <out_dir>
+//   generate-protos <bproto> <schemas.json> <out_dir>
 //
-// <schemas.tsv> lines have the form: <proto_file>\t<import_path>
+// <schemas.json> is a JSON array of `ProtoSourceSet` objects emitted by `rules-proto`.
 
 const DESCRIPTOR_PROTO: str = "google/protobuf/descriptor.proto"
+
+/// A list-form `.proto` input paired with its Weld `short_path`.
+@derive(std.Json)
+pub struct ProtoFile {
+    pub short_path: str
+    pub file: str
+}
+
+/// One target's `.proto` inputs, matching `rules-proto`'s `ProtoSourceSet`.
+@derive(std.Json)
+pub struct ProtoSourceSet {
+    pub package: str
+    pub srcs: Vec<ProtoFile>
+    pub named_srcs: Map<str, str>
+    pub named_dir: Option<str>
+}
 
 /// A `.proto` file and the path that `import` statements use for it.
 pub struct Schema {
@@ -36,7 +52,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() != 3 {
-            std.sys.Stdio.eprintln("usage: generate-protos <bproto> <schemas.tsv> <out_dir>")
+            std.sys.Stdio.eprintln("usage: generate-protos <bproto> <schemas.json> <out_dir>")
             return 2
         }
         try {
@@ -48,6 +64,10 @@ pub fn main() -> u8 {
             }
             NoSchemas { .. } => {
                 std.sys.Stdio.eprintln("rules_blood_proto: no .proto files to generate")
+                1
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("rules_blood_proto: invalid JSON in ${args[1]}")
                 1
             }
             std.sys.IoError { kind, path } => {
@@ -66,8 +86,9 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn generate(bproto: str, schemas_path: str, out_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnreadableSchema, NoSchemas, std.sys.IoError, std.Malformed, NotFound } {
-    let schemas = parse_schemas(std.sys.Fs.read_text(schemas_path)?)?
+priv fn generate(bproto: str, schemas_path: str, out_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UnreadableSchema, NoSchemas, std.json.Bad, std.sys.IoError, std.Malformed, NotFound } {
+    let source_sets = std.json.decode<Vec<ProtoSourceSet>>(std.sys.Fs.read_text(schemas_path)?)?
+    let schemas = collect_schema_sets(source_sets)?
     if schemas.is_empty() { fail NoSchemas {} }
     let resolved_out = resolve_output_dir(out_dir)?
     // bproto accepts one `--proto-path` and rejects symlinks, so every file is copied into one real directory.
@@ -156,23 +177,59 @@ pub fn is_valid_import_path(path: str) -> bool {
     true
 }
 
-/// Reads `<schemas.tsv>`, validating every entry and leaving out `descriptor.proto`, which `bproto` cannot generate.
-pub fn parse_schemas(text: str) -> Vec<Schema> fails { UnreadableSchema } {
+/// Computes the `.proto` import path for a list-form `srcs` entry.
+///
+/// Weld's `short_path` is repo-relative for source files and target-relative for generated files.
+pub fn resolve_import_path(package: str, entry: ProtoFile) -> str {
+    if !entry.file.starts_with("weld-out/gen/") || package.is_empty() {
+        return entry.short_path.clone()
+    }
+    let pkg = std.text.trim_matches(package, "/")
+    let rel = strip_leading_slashes(entry.short_path)
+    if pkg.is_empty() { rel.clone() } else if rel.is_empty() { pkg.clone() } else { "$pkg/$rel" }
+}
+
+priv fn strip_leading_slashes(path: str) -> str {
+    let start: u64 = 0
+    while start < path.len() && path.byte(start) == '/' { start += 1 }
+    path[start..path.len()].clone()
+}
+
+/// Merges `ProtoSourceSet`s by import path in sorted order, validating paths and omitting `descriptor.proto`.
+pub fn collect_schema_sets(source_sets: [ProtoSourceSet]) -> Vec<Schema> fails { UnreadableSchema } {
+    let files: Map<str, str> = Map.new()
+    for source_set in source_sets {
+        for entry in source_set.srcs {
+            let import_path = resolve_import_path(source_set.package, entry)
+            insert_schema(mut files, move import_path, entry.file.clone())?
+        }
+        for import_path in source_set.named_srcs.keys_view() {
+            let file = match source_set.named_dir {
+                .Some(dir) => std.path.join(dir, import_path)
+                .None => source_set.named_srcs.lookup(import_path) ?? ""
+            }
+            insert_schema(mut files, import_path.clone(), move file)?
+        }
+    }
+    let keys = files.keys()
+    keys.sort()
     let schemas: Vec<Schema> = []
-    for line in text.lines() {
-        if line.is_empty() { continue }
-        let columns = line.split("\t")
-        if columns.len() != 2 || columns[0].is_empty() {
-            fail UnreadableSchema { import_path: line.clone(), reason: "malformed schema entry" }
-        }
-        if !is_valid_import_path(columns[1]) {
-            fail UnreadableSchema { import_path: columns[1].clone(), reason: "invalid import path" }
-        }
-        if columns[1] != DESCRIPTOR_PROTO {
-            schemas.push(Schema { file: columns[0].clone(), import_path: columns[1].clone() })
+    for import_path in keys {
+        if import_path != DESCRIPTOR_PROTO {
+            schemas.push(Schema { file: files.lookup(import_path) ?? "", import_path: import_path.clone() })
         }
     }
     schemas
+}
+
+priv fn insert_schema(mut files: Map<str, str>, move import_path: str, move file: str) fails { UnreadableSchema } {
+    if file.is_empty() {
+        fail UnreadableSchema { import_path, reason: "empty schema file path" }
+    }
+    if !is_valid_import_path(import_path) {
+        fail UnreadableSchema { import_path, reason: "invalid import path" }
+    }
+    files.insert(move import_path, move file)
 }
 
 priv fn stage_schema(schema: Schema, scratch: std.r#test.TempDir) needs { std.sys.Fs } fails { UnreadableSchema, std.sys.IoError, NotFound } {

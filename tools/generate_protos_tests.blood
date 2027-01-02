@@ -276,38 +276,63 @@ test "removeOptionExtensions_nonOptionExtend_preservesBlock" {
     assert checked > 0
 }
 
-test "parseSchemas_descriptorProto_leavesItOut" {
-    // Arrange: the list has the descriptor and one other file.
-    let text = "in/d.proto\tgoogle/protobuf/descriptor.proto\nin/a.proto\tapi/a.proto\n"
+test "collectSchemaSets_descriptorAndNamedDir_filtersAndSorts" {
+    // Arrange: descriptor.proto in named_srcs plus z.proto and a.proto in list srcs.
+    let named_srcs: Map<str, str> = Map.new()
+    named_srcs.insert("google/protobuf/descriptor.proto", "raw/d.proto")
+    named_srcs.insert("api/m.proto", "raw/m.proto")
+    let source_set = ProtoSourceSet {
+        package: "api",
+        srcs: [
+            ProtoFile { short_path: "api/z.proto", file: "api/z.proto" },
+            ProtoFile { short_path: "gen.proto", file: "weld-out/gen/cfg/repo/1/api/gen/gen.proto" },
+        ],
+        named_srcs,
+        named_dir: .Some("weld-out/gen/cfg/repo/1/api/t/named_sources"),
+    }
 
-    // Act: read the list.
-    let schemas = parse_schemas(text)?
+    // Act: collect the schemas.
+    let schemas = collect_schema_sets([source_set])?
 
-    // Assert: only the other file is generated.
-    assert schemas.len() == 1
-    assert schemas[0].file == "in/a.proto"
-    assert schemas[0].import_path == "api/a.proto"
+    // Assert: descriptor.proto is omitted, named_dir is used, and results are sorted.
+    assert schemas.len() == 3
+    assert schemas[0].import_path == "api/gen.proto"
+    assert schemas[0].file == "weld-out/gen/cfg/repo/1/api/gen/gen.proto"
+    assert schemas[1].import_path == "api/m.proto"
+    assert schemas[1].file == "weld-out/gen/cfg/repo/1/api/t/named_sources/api/m.proto"
+    assert schemas[2].import_path == "api/z.proto"
+    assert schemas[2].file == "api/z.proto"
 }
 
-test "parseSchemas_descriptorOnly_returnsEmpty" {
-    // Arrange: the list contains only descriptor.proto.
-    let text = "in/d.proto\tgoogle/protobuf/descriptor.proto\n"
+test "collectSchemaSets_descriptorOnly_returnsEmpty" {
+    // Arrange: a source set containing only descriptor.proto.
+    let named_srcs: Map<str, str> = Map.new()
+    named_srcs.insert("google/protobuf/descriptor.proto", "in/d.proto")
+    let source_set = ProtoSourceSet {
+        package: "",
+        srcs: [],
+        named_srcs,
+        named_dir: .None,
+    }
 
-    // Act: read the list.
-    let schemas = parse_schemas(text)?
+    // Act: collect the schemas.
+    let schemas = collect_schema_sets([source_set])?
 
     // Assert: no generatable schemas remain.
     assert schemas.is_empty()
 }
 
-test "parseSchemas_unsafeImportPaths_fails" {
+test "collectSchemaSets_unsafeImportPaths_fails" {
     // Arrange: absolute, traversal, drive-prefixed, backslash, and malformed import paths.
     let bad_paths = ["/etc/passwd", "../escape.proto", "a/../b.proto", "./a.proto", "a//b.proto", "a\\b.proto", "C:a.proto", "a/", ""]
     let rejected: u64 = 0
 
-    // Act: validate and parse each unsafe path.
+    // Act: validate and collect each unsafe path.
     for path in bad_paths {
-        if !is_valid_import_path(path) && (try parse_schemas("in/a.proto\t$path\n")).is_err() {
+        let named_srcs: Map<str, str> = Map.new()
+        named_srcs.insert(path.clone(), "in/a.proto")
+        let source_set = ProtoSourceSet { package: "", srcs: [], named_srcs, named_dir: .None }
+        if !is_valid_import_path(path) && (try collect_schema_sets([source_set])).is_err() {
             rejected += 1
         }
     }
@@ -316,16 +341,21 @@ test "parseSchemas_unsafeImportPaths_fails" {
     assert rejected == bad_paths.len()
 }
 
-test "parseSchemas_malformedLine_fails" {
-    // Arrange: a schema entry missing its tab separator.
-    let text = "in/a.proto api/a.proto\n"
+test "collectSchemaSets_emptyFilePath_fails" {
+    // Arrange: a schema entry with an empty file path.
+    let source_set = ProtoSourceSet {
+        package: "",
+        srcs: [ProtoFile { short_path: "api/a.proto", file: "" }],
+        named_srcs: Map.new(),
+        named_dir: .None,
+    }
 
-    // Act: parse the schema list.
-    let result = try parse_schemas(text)
+    // Act: collect the schemas.
+    let result = try collect_schema_sets([source_set])
 
-    // Assert: malformed lines are rejected rather than silently dropped.
+    // Assert: empty file paths are rejected rather than silently skipped.
     let .Some(error) = result.err() else { assert false }
-    assert error.reason == "malformed schema entry"
+    assert error.reason == "empty schema file path"
 }
 
 test "splitOutputDir_bareAndTrailingSlash_normalizesParentToDot" {
